@@ -16,9 +16,10 @@ const PaymentSchema = new mongoose.Schema(
     penaltyAmount: { type: Number, default: 0 },
     total: { type: Number, required: true },
     currency: { type: String, default: 'bdt' },
+    // open: checkout started, nothing paid yet. canceled: checkout closed without a payment.
     status: {
       type: String,
-      enum: ['succeeded', 'failed', 'processing'],
+      enum: ['succeeded', 'failed', 'processing', 'open', 'canceled'],
       default: 'processing',
     },
     stripePaymentIntentId: { type: String },

@@ -13,7 +13,8 @@ const {
   monthLabel,
 } = require('../utils/months');
 const { createNotification } = require('../services/notificationService');
-const { reconcileProcessingPayments } = require('../services/paymentService');
+const { calculateMoveOutFine, loadRentalPayments } = require('../services/paymentService');
+const { HOLD_MINUTES, isListingFreeFor, newHoldExpiry } = require('../services/rentalHoldService');
 const { sendMail } = require('../utils/mailer');
 const { buildMoveOutNoticeEmail } = require('../utils/rentalEmail');
 const { formatListingAddress } = require('../utils/address');
@@ -83,25 +84,20 @@ const calculateTotals = ({ rentPrice, serviceChargePerMonth, monthsCount, fineAm
 const computeMoveOutDue = async (rental, listing) => {
   const moveOutMonth = rental.moveOutNoticeMonth;
   const nowMonth = currentMonth();
-  const noticeMonth = rental.moveOutNoticeGivenAt ? currentMonth(rental.moveOutNoticeGivenAt) : nowMonth;
-  const noticeValidMonth = addMonths(noticeMonth, 1);
-  const fineAmount = compareMonths(moveOutMonth, noticeValidMonth) < 0 ? listing.rent : 0;
   const overstay = compareMonths(nowMonth, moveOutMonth) > 0;
   const requiredPaidUntil = overstay ? nowMonth : moveOutMonth;
 
-  const payments = await Payment.find({
-    rentalId: rental._id,
-    status: { $in: ['succeeded', 'processing'] },
-  });
-  await reconcileProcessingPayments(payments, { notify: false });
-  const activePayments = payments.filter((payment) => ['succeeded', 'processing'].includes(payment.status));
+  const { activePayments } = await loadRentalPayments(rental._id);
+  const fineAmount = calculateMoveOutFine({ rental, rent: listing.rent, payments: activePayments });
   const { paidMonths, blockedMonths, processingMonths } = collectPaymentMonths(activePayments);
 
   const nextMonth = nextUnpaidMonth(rental.startMonth, paidMonths);
   const dueRange =
     nextMonth && compareMonths(nextMonth, requiredPaidUntil) <= 0 ? listMonths(nextMonth, requiredPaidUntil) : [];
   const dueMonths = dueRange.filter((month) => !paidMonths.has(month));
-  const processingOverlap = dueMonths.some((month) => processingMonths.has(month));
+  const processingOverlap =
+    dueMonths.some((month) => processingMonths.has(month)) ||
+    activePayments.some((payment) => payment.status === 'processing' && payment.penaltyAmount > 0);
 
   return {
     dueMonths,
@@ -123,28 +119,30 @@ exports.startRental = async (req, res) => {
       return res.status(400).json({ message: 'This listing is not available for rent.' });
     }
 
-    let rental = await Rental.findOne({
-      tenantId: req.user.id,
-      listingId: listing._id,
-      status: 'active',
-    });
+    const ownRental = { tenantId: req.user.id, listingId: listing._id, status: 'active' };
+    let rental = await Rental.findOneAndUpdate(ownRental, { holdExpiresAt: newHoldExpiry() }, { new: true });
 
+    if (!rental && (await isListingFreeFor(listing._id, req.user.id))) {
+      try {
+        rental = await Rental.create({
+          ...ownRental,
+          landlordId: listing.owner,
+          startMonth: listing.rentStartMonth,
+          holdExpiresAt: newHoldExpiry(),
+        });
+      } catch (err) {
+        // The unique index stopped a second rental that was started at the same moment.
+        if (err?.code !== 11000) throw err;
+        rental = await Rental.findOne(ownRental);
+      }
+    }
     if (!rental) {
-      rental = await Rental.create({
-        tenantId: req.user.id,
-        landlordId: listing.owner,
-        listingId: listing._id,
-        startMonth: listing.rentStartMonth,
-        status: 'active',
+      return res.status(409).json({
+        message: `Another tenant has already taken this home. If they do not pay, it opens up again within ${HOLD_MINUTES} minutes.`,
       });
     }
 
-    const payments = await Payment.find({
-      rentalId: rental._id,
-      status: { $in: ['succeeded', 'processing'] },
-    });
-    await reconcileProcessingPayments(payments, { notify: false });
-    const activePayments = payments.filter((payment) => ['succeeded', 'processing'].includes(payment.status));
+    const { activePayments } = await loadRentalPayments(rental._id);
     const { paidMonths, blockedMonths } = collectPaymentMonths(activePayments);
     const nextMonth = nextUnpaidMonth(rental.startMonth, blockedMonths);
     const startMonthPaid = paidMonths.has(listing.rentStartMonth);
@@ -173,12 +171,7 @@ exports.getRentalById = async (req, res) => {
     );
     if (!rental) return res.status(404).json({ message: 'Rental not found.' });
 
-    const payments = await Payment.find({
-      rentalId: rental._id,
-      status: { $in: ['succeeded', 'processing'] },
-    });
-    await reconcileProcessingPayments(payments, { notify: false });
-    const activePayments = payments.filter((payment) => ['succeeded', 'processing'].includes(payment.status));
+    const { activePayments } = await loadRentalPayments(rental._id);
     const { paidMonths, blockedMonths } = collectPaymentMonths(activePayments);
     const nextMonth = nextUnpaidMonth(rental.startMonth, blockedMonths);
     const startMonthPaid = paidMonths.has(rental.listingId?.rentStartMonth);
@@ -377,14 +370,7 @@ exports.leaveRental = async (req, res) => {
       });
     }
     if (due.fineAmount > 0) {
-      const penaltyPayment = await Payment.findOne({
-        rentalId: rental._id,
-        status: 'succeeded',
-        penaltyAmount: { $gte: due.fineAmount },
-      }).sort({ createdAt: -1 });
-      if (!penaltyPayment) {
-        return res.status(400).json({ message: 'Please pay the move-out notice fine before leaving.' });
-      }
+      return res.status(400).json({ message: 'Please pay the move-out notice fine before leaving.' });
     }
 
     rental.status = 'ended';

@@ -7,10 +7,16 @@ const User = require('../models/User');
 const { generateReceiptPdf } = require('../utils/generateReceiptPdf');
 const { MONTH_REGEX, addMonths, compareMonths, currentMonth, listMonths, nextUnpaidMonth } = require('../utils/months');
 const {
+  HIDDEN_PAYMENT_STATUSES,
+  calculateMoveOutFine,
+  cancelCheckouts,
   finalizeSucceededPayment,
   finalizeFailedPayment,
+  loadRentalPayments,
   reconcileProcessingPayments,
+  syncPayment,
 } = require('../services/paymentService');
+const { isListingFreeFor, newHoldExpiry } = require('../services/rentalHoldService');
 
 const stripe = stripeSdk(process.env.STRIPE_SECRET_KEY || 'sk_test_missing');
 const STRIPE_CURRENCY = process.env.STRIPE_CURRENCY || 'bdt';
@@ -75,15 +81,27 @@ exports.createPaymentIntent = async (req, res) => {
       return res.status(400).json({ message: 'Selected months must be an array.' });
     }
 
-    const rental = await Rental.findOne({ _id: rentalId, tenantId: req.user.id, status: 'active' });
-    if (!rental) return res.status(404).json({ message: 'Rental not found.' });
+    // Keeps the home reserved while the tenant pays.
+    const rental = await Rental.findOneAndUpdate(
+      { _id: rentalId, tenantId: req.user.id, status: 'active' },
+      { holdExpiresAt: newHoldExpiry() },
+      { new: true }
+    );
+    if (!rental) {
+      const expired = await Rental.exists({ _id: rentalId, tenantId: req.user.id, status: 'expired' });
+      return expired
+        ? res.status(409).json({ message: 'Your reservation ran out and another tenant has taken this home.' })
+        : res.status(404).json({ message: 'Rental not found.' });
+    }
 
     const listing = await Listing.findById(rental.listingId);
     if (!listing) return res.status(404).json({ message: 'Listing not found.' });
 
     const incomingMonths = selectedMonths;
     const normalizedMonths = normalizeMonths(incomingMonths);
-    if (!normalizedMonths.length) {
+    const useLeaveFlow = Boolean(leaveFlow || moveOutMonth);
+    // When leaving, the notice fine can be all that is left to pay.
+    if (!normalizedMonths.length && !useLeaveFlow) {
       return res.status(400).json({ message: 'Please select at least one month to pay.' });
     }
     if (normalizedMonths.length !== incomingMonths.length) {
@@ -94,7 +112,16 @@ exports.createPaymentIntent = async (req, res) => {
       return res.status(400).json({ message: `Invalid month format: ${invalidMonth}` });
     }
 
-    const useLeaveFlow = Boolean(leaveFlow || moveOutMonth);
+    const { activePayments, openCheckouts, allChecked } = await loadRentalPayments(rental._id);
+    if (!allChecked) {
+      return res
+        .status(503)
+        .json({ message: 'We could not check your earlier payment with Stripe. Please try again in a minute.' });
+    }
+    if (!activePayments.length && !(await isListingFreeFor(rental.listingId, rental.tenantId))) {
+      return res.status(409).json({ message: 'Another tenant has already taken this home.' });
+    }
+
     const rentPerMonth = Number(listing.rent);
     const serviceChargePerMonth = Number(listing.serviceCharge) || 0;
     let penaltyAmount = 0;
@@ -115,17 +142,9 @@ exports.createPaymentIntent = async (req, res) => {
         return res.status(400).json({ message: 'Move-out month cannot be before the rental start month.' });
       }
 
-      const payments = await Payment.find({
-        rentalId: rental._id,
-        status: { $in: ['succeeded', 'processing'] },
-      });
-      await reconcileProcessingPayments(payments, { notify: false });
-      const activePayments = payments.filter((payment) => ['succeeded', 'processing'].includes(payment.status));
       const { paidMonths, processingMonths } = collectPaymentMonths(activePayments);
 
-      const noticeMonth = rental.moveOutNoticeGivenAt ? currentMonth(rental.moveOutNoticeGivenAt) : currentMonth();
-      const noticeValidMonth = addMonths(noticeMonth, 1);
-      penaltyAmount = compareMonths(effectiveMoveOutMonth, noticeValidMonth) < 0 ? rentPerMonth : 0;
+      penaltyAmount = calculateMoveOutFine({ rental, rent: rentPerMonth, payments: activePayments });
 
       const nowMonth = currentMonth();
       const requiredPaidUntil =
@@ -137,7 +156,10 @@ exports.createPaymentIntent = async (req, res) => {
           : [];
       const dueMonths = dueRange.filter((month) => !paidMonths.has(month));
 
-      if (dueMonths.some((month) => processingMonths.has(month))) {
+      if (
+        dueMonths.some((month) => processingMonths.has(month)) ||
+        activePayments.some((payment) => payment.status === 'processing' && payment.penaltyAmount > 0)
+      ) {
         return res
           .status(409)
           .json({ message: 'A payment is still processing. Please wait for confirmation.' });
@@ -155,12 +177,6 @@ exports.createPaymentIntent = async (req, res) => {
         return res.status(400).json({ message: 'No due payment remains for this move-out.' });
       }
     } else {
-      const payments = await Payment.find({
-        rentalId: rental._id,
-        status: { $in: ['succeeded', 'processing'] },
-      });
-      await reconcileProcessingPayments(payments, { notify: false });
-      const activePayments = payments.filter((payment) => ['succeeded', 'processing'].includes(payment.status));
       const { paidMonths, blockedMonths } = collectPaymentMonths(activePayments);
       const expectedStart = nextUnpaidMonth(rental.startMonth, blockedMonths);
 
@@ -237,6 +253,39 @@ exports.createPaymentIntent = async (req, res) => {
       return res.status(500).json({ message: 'Stripe is not configured.', code: 'stripe_not_configured' });
     }
 
+    const buildResponse = (payment, clientSecret) => ({
+      clientSecret,
+      paymentId: payment._id,
+      total,
+      rentSubtotal,
+      serviceCharge: serviceChargeTotal,
+      serviceChargePerMonth,
+      serviceChargeTotal,
+      tax,
+      platformFee,
+      penaltyAmount,
+      monthsPaid: normalizedMonths,
+    });
+
+    // Go back to the same checkout when nothing changed, and close any other, so only one can ever be paid.
+    const reusable = openCheckouts.find(
+      ({ payment, paymentIntent: existing }) =>
+        existing.status === 'requires_payment_method' &&
+        existing.amount === amountInSmallestUnit &&
+        existing.currency === STRIPE_CURRENCY.toLowerCase() &&
+        payment.monthsPaid.join() === normalizedMonths.join() &&
+        payment.penaltyAmount === penaltyAmount &&
+        (payment.moveOutMonth || null) === effectiveMoveOutMonth
+    );
+    if (!(await cancelCheckouts(openCheckouts.filter((checkout) => checkout !== reusable)))) {
+      return res
+        .status(409)
+        .json({ message: 'An earlier payment is still being processed. Please try again in a minute.' });
+    }
+    if (reusable) {
+      return res.json(buildResponse(reusable.payment, reusable.paymentIntent.client_secret));
+    }
+
     let paymentIntent;
     try {
       paymentIntent = await stripe.paymentIntents.create({
@@ -269,24 +318,12 @@ exports.createPaymentIntent = async (req, res) => {
       penaltyAmount,
       total,
       currency: STRIPE_CURRENCY,
-      status: 'processing',
+      status: 'open',
       stripePaymentIntentId: paymentIntent.id,
       moveOutMonth: useLeaveFlow ? effectiveMoveOutMonth : undefined,
     });
 
-    return res.json({
-      clientSecret: paymentIntent.client_secret,
-      paymentId: payment._id,
-      total,
-      rentSubtotal,
-      serviceCharge: serviceChargeTotal,
-      serviceChargePerMonth,
-      serviceChargeTotal,
-      tax,
-      platformFee,
-      penaltyAmount,
-      monthsPaid: normalizedMonths,
-    });
+    return res.json(buildResponse(payment, paymentIntent.client_secret));
   } catch (err) {
     console.error('Create payment intent error', err);
     return res.status(500).json({ message: 'Unable to create payment intent.', code: err?.code || 'payment_intent_error' });
@@ -335,10 +372,10 @@ exports.handleStripeWebhook = async (req, res) => {
 exports.getTenantPayments = async (req, res) => {
   try {
     const limit = Number(req.query.limit);
-    const query = { tenantId: req.user.id };
+    const query = { tenantId: req.user.id, status: { $nin: HIDDEN_PAYMENT_STATUSES } };
     const processingPayments = await Payment.find({
       ...query,
-      status: 'processing',
+      status: { $in: ['open', 'processing'] },
       stripePaymentIntentId: { $exists: true },
     });
     await reconcileProcessingPayments(processingPayments, { notify: false });
@@ -358,8 +395,7 @@ exports.getTenantPayments = async (req, res) => {
 exports.getLandlordPayments = async (req, res) => {
   try {
     const { status, listingId, startDate, endDate } = req.query;
-    const query = { landlordId: req.user.id };
-    if (status) query.status = status;
+    const query = { landlordId: req.user.id, status: status || { $nin: HIDDEN_PAYMENT_STATUSES } };
     if (listingId) query.listingId = listingId;
     if (startDate || endDate) {
       query.createdAt = {};
@@ -368,7 +404,7 @@ exports.getLandlordPayments = async (req, res) => {
     }
     const processingPayments = await Payment.find({
       ...query,
-      status: 'processing',
+      status: { $in: ['open', 'processing'] },
       stripePaymentIntentId: { $exists: true },
     });
     await reconcileProcessingPayments(processingPayments, { notify: false });
@@ -435,15 +471,7 @@ exports.getPaymentStatus = async (req, res) => {
       return res.json({ status: payment.status });
     }
 
-    const paymentIntent = await stripe.paymentIntents.retrieve(payment.stripePaymentIntentId, {
-      expand: ['charges.data'],
-    });
-    if (paymentIntent.status === 'succeeded') {
-      await finalizeSucceededPayment(payment, paymentIntent, { notify: false });
-    } else if (['requires_payment_method', 'canceled'].includes(paymentIntent.status)) {
-      await finalizeFailedPayment(payment, paymentIntent, { notify: false });
-    }
-
+    await syncPayment(payment, { notify: false });
     return res.json({ status: payment.status });
   } catch (err) {
     console.error(err);
